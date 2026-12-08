@@ -165,7 +165,7 @@ fn snapper_pre_post_and_restore_file_work_against_mock() {
         "ok".into(),
     );
     mock.responses.insert(
-        "snapper -c root create --print-number --type pre --description test".into(),
+        "snapper --no-dbus -c root create --print-number --type pre --description test".into(),
         CmdOutput {
             status: 0,
             stdout: "42\n".into(),

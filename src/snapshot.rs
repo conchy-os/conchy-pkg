@@ -43,7 +43,11 @@ impl<'a> SnapperManager<'a> {
     }
 
     pub fn list(&self) -> Result<Vec<SnapshotInfo>> {
-        let out = run_checked(self.runner, "snapper", &["-c", "root", "--jsonout", "list"])?;
+        let out = run_checked(
+            self.runner,
+            "snapper",
+            &["--no-dbus", "-c", "root", "--jsonout", "list"],
+        )?;
         let parsed: SnapperListJson = serde_json::from_str(&out.stdout)
             .context("failed to parse snapper --jsonout list output")?;
         Ok(parsed.root)
@@ -56,6 +60,7 @@ impl<'a> SnapperManager<'a> {
         pre_number: Option<u64>,
     ) -> Result<u64> {
         let mut args = vec![
+            "--no-dbus",
             "-c",
             "root",
             "create",
@@ -81,7 +86,11 @@ impl<'a> SnapperManager<'a> {
 
     pub fn status(&self, from: u64, to: u64) -> Result<String> {
         let range = format!("{from}..{to}");
-        let out = run_checked(self.runner, "snapper", &["-c", "root", "status", &range])?;
+        let out = run_checked(
+            self.runner,
+            "snapper",
+            &["--no-dbus", "-c", "root", "status", &range],
+        )?;
         Ok(out.stdout)
     }
 
@@ -111,7 +120,11 @@ impl<'a> SnapperManager<'a> {
             bail!("cannot delete active root subvolume #0");
         }
         let id = snapshot.to_string();
-        run_checked(self.runner, "snapper", &["-c", "root", "delete", &id])?;
+        run_checked(
+            self.runner,
+            "snapper",
+            &["--no-dbus", "-c", "root", "delete", &id],
+        )?;
         self.sync_boot_menu();
         Ok(())
     }
@@ -159,13 +172,24 @@ impl<'a> SnapperManager<'a> {
     }
 
     fn resolve_root_btrfs_device(&self) -> Result<String> {
-        let out = run_checked(self.runner, "findmnt", &["-n", "-o", "SOURCE", "/"])?;
-        let raw = out.stdout.trim();
-        let dev = raw.split('[').next().unwrap_or(raw).trim().to_string();
-        if dev.is_empty() {
-            bail!("unable to determine Btrfs root device from findmnt");
+        for target in ["/.snapshots", "/", "/home", "/var/log"] {
+            if let Ok(out) = self
+                .runner
+                .run("findmnt", &["-n", "-o", "FSTYPE,SOURCE", target], &[])
+                && out.status == 0
+            {
+                let mut parts = out.stdout.split_whitespace();
+                let fstype = parts.next().unwrap_or("");
+                let raw_src = parts.next().unwrap_or("");
+                if fstype == "btrfs" {
+                    let dev = raw_src.split('[').next().unwrap_or(raw_src).trim();
+                    if dev.starts_with('/') {
+                        return Ok(dev.to_string());
+                    }
+                }
+            }
         }
-        Ok(dev)
+        bail!("unable to determine Btrfs root device from findmnt");
     }
 
     fn swap_at_subvolume(&self, top_mnt: &Path, snapshot: u64) -> Result<()> {
@@ -215,5 +239,45 @@ impl<'a> SnapperManager<'a> {
         if self.runner.which("conchy-snap-boot") {
             let _ = self.runner.run("conchy-snap-boot", &["sync"], &[]);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runner::{CmdOutput, CommandRunner};
+
+    struct OverlayMockRunner;
+
+    impl CommandRunner for OverlayMockRunner {
+        fn which(&self, _program: &str) -> bool {
+            true
+        }
+
+        fn run(&self, program: &str, args: &[&str], _env: &[(&str, &str)]) -> Result<CmdOutput> {
+            assert_eq!(program, "findmnt");
+            let stdout = match args.last().copied() {
+                Some("/.snapshots") => "btrfs /dev/mapper/cryptroot[@snapshots]\n",
+                Some("/") => "overlay overlay\n",
+                _ => "",
+            };
+            Ok(CmdOutput {
+                status: 0,
+                stdout: stdout.into(),
+                stderr: String::new(),
+            })
+        }
+    }
+
+    #[test]
+    fn resolves_btrfs_device_when_root_is_overlayfs() {
+        let mgr = SnapperManager {
+            runner: &OverlayMockRunner,
+            root: PathBuf::from("/"),
+        };
+        assert_eq!(
+            mgr.resolve_root_btrfs_device().unwrap(),
+            "/dev/mapper/cryptroot"
+        );
     }
 }
