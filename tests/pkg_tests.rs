@@ -183,3 +183,118 @@ fn snapper_pre_post_and_restore_file_work_against_mock() {
     let dst = mgr.restore_file(42, "/etc/test.conf").unwrap();
     assert_eq!(fs::read_to_string(dst).unwrap(), "restored=1\n");
 }
+
+#[test]
+fn rolling_news_parses_persists_and_blocks_conchy_update_until_acknowledged() {
+    use conchy_pkg::news::{NewsState, blocking_news, filter_unread, load_news_from_dirs};
+
+    let tmp = TempDir::new().unwrap();
+    let news_dir = tmp.path().join("news");
+    let state_path = tmp.path().join("state/read-news.json");
+    fs::create_dir_all(&news_dir).unwrap();
+
+    fs::write(news_dir.join("README.md"), "# Ignored README\n").unwrap();
+    fs::write(
+        news_dir.join("2026-12-01-info.md"),
+        "---\ntitle: Routine note\ndate: 2026-12-01\nrequires_action: false\n---\n\nJust info.\n",
+    )
+    .unwrap();
+    fs::write(
+        news_dir.join("2026-12-09-manual-step.md"),
+        "---\ntitle: Manual migration needed\ndate: 2026-12-09\nrequires_action: true\n---\n\nRun `conchy-system migrate` before updating.\n",
+    )
+    .unwrap();
+
+    let items = load_news_from_dirs(std::slice::from_ref(&news_dir)).unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0].id, "2026-12-09-manual-step");
+    assert!(items[0].requires_action);
+    assert_eq!(items[1].id, "2026-12-01-info");
+    assert!(!items[1].requires_action);
+
+    let state = NewsState::load(&state_path).unwrap();
+    let unread = filter_unread(&items, &state);
+    assert_eq!(unread.len(), 2);
+    assert_eq!(blocking_news(&unread).len(), 1);
+
+    let bin = env!("CARGO_BIN_EXE_conchy-update");
+
+    // 1. `--check --json` reports unread news and news_action_required = true.
+    let check_out = Command::new(bin)
+        .args([
+            "--check",
+            "--json",
+            "--backend",
+            "none",
+            "--news-dir",
+            news_dir.to_str().unwrap(),
+            "--news-state",
+            state_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(check_out.status.success());
+    let report: serde_json::Value = serde_json::from_slice(&check_out.stdout).unwrap();
+    assert_eq!(report["news_action_required"], true);
+    assert_eq!(report["unread_news"].as_array().unwrap().len(), 2);
+
+    // 2. Non-interactive update MUST stop when requires_action news is unread.
+    let blocked_out = Command::new(bin)
+        .args([
+            "--yes",
+            "--backend",
+            "none",
+            "--news-dir",
+            news_dir.to_str().unwrap(),
+            "--news-state",
+            state_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !blocked_out.status.success(),
+        "conchy-update must fail while requires_action news is unread"
+    );
+    let stderr = String::from_utf8_lossy(&blocked_out.stderr);
+    assert!(
+        stderr.contains("2026-12-09-manual-step"),
+        "stderr should mention blocking news id, got: {stderr}"
+    );
+
+    // 3. Acknowledging the blocking item allows update to proceed cleanly.
+    let ack_out = Command::new(bin)
+        .args([
+            "--ack-news",
+            "2026-12-09-manual-step",
+            "--news-dir",
+            news_dir.to_str().unwrap(),
+            "--news-state",
+            state_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(ack_out.status.success());
+
+    let ok_out = Command::new(bin)
+        .args([
+            "--yes",
+            "--backend",
+            "none",
+            "--news-dir",
+            news_dir.to_str().unwrap(),
+            "--news-state",
+            state_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        ok_out.status.success(),
+        "conchy-update should succeed after ack, stderr: {}",
+        String::from_utf8_lossy(&ok_out.stderr)
+    );
+
+    // 4. Informational item was also marked read after the update ran.
+    let final_state = NewsState::load(&state_path).unwrap();
+    assert!(final_state.is_read("2026-12-09-manual-step"));
+    assert!(final_state.is_read("2026-12-01-info"));
+}

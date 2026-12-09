@@ -1,6 +1,7 @@
 //! Unified package update abstraction, snapshot coordinator, and polkit helper core.
 
 pub mod backends;
+pub mod news;
 pub mod runner;
 pub mod snapshot;
 
@@ -55,6 +56,10 @@ pub struct UpdateRunReport {
     pub check_only: bool,
     pub active_backends: Vec<String>,
     pub updates: Vec<PackageUpdate>,
+    #[serde(default)]
+    pub unread_news: Vec<news::NewsItem>,
+    #[serde(default)]
+    pub news_action_required: bool,
     pub pre_snapshot: Option<u64>,
     pub post_snapshot: Option<u64>,
     pub upgraded: Vec<UpgradeOutcome>,

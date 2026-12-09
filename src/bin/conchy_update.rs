@@ -9,6 +9,10 @@ use anyhow::{Context, Result, bail};
 use clap::Parser;
 
 use conchy_pkg::backends::all_backends;
+use conchy_pkg::news::{
+    NewsItem, NewsState, blocking_news, default_news_dirs, default_state_path, filter_unread,
+    load_news_from_dirs,
+};
 use conchy_pkg::runner::{CommandRunner, OsCommandRunner};
 use conchy_pkg::snapshot::SnapperManager;
 use conchy_pkg::{ProgressEvent, UpdateRunReport, UpgradeOutcome, triggers_reboot_hint};
@@ -39,6 +43,22 @@ struct Cli {
     #[arg(long)]
     no_snapshots: bool,
 
+    /// Show unread rolling-release news and exit.
+    #[arg(long)]
+    news: bool,
+
+    /// Mark rolling-release news ID(s) as read (use 'all' to acknowledge all unread items).
+    #[arg(long, value_name = "ID")]
+    ack_news: Vec<String>,
+
+    /// Override directory containing rolling-release news Markdown files.
+    #[arg(long, value_name = "DIR")]
+    news_dir: Option<PathBuf>,
+
+    /// Override JSON file storing acknowledged news IDs.
+    #[arg(long, value_name = "FILE")]
+    news_state: Option<PathBuf>,
+
     /// Only update selected packages (passed cleanly without shell interpolation).
     #[arg(value_name = "PKG")]
     packages: Vec<String>,
@@ -64,6 +84,56 @@ fn run() -> Result<()> {
         conchy_pkg::validate_pkg_name(p)?;
     }
 
+    let privileged = is_root();
+    let news_dirs = match &cli.news_dir {
+        Some(dir) => vec![dir.clone()],
+        None => default_news_dirs(),
+    };
+    let news_state_path = cli
+        .news_state
+        .clone()
+        .unwrap_or_else(|| default_state_path(privileged));
+
+    let all_news = load_news_from_dirs(&news_dirs)?;
+    let mut news_state = NewsState::load(&news_state_path)?;
+
+    if !cli.ack_news.is_empty() {
+        let unread_before = filter_unread(&all_news, &news_state);
+        if cli.ack_news.iter().any(|id| id.eq_ignore_ascii_case("all")) {
+            news_state.mark_read(unread_before.iter().map(|n| n.id.clone()));
+        } else {
+            for id in &cli.ack_news {
+                if !all_news.iter().any(|n| &n.id == id) {
+                    bail!("unknown news item '{id}'");
+                }
+                news_state.mark_read([id.clone()]);
+            }
+        }
+        news_state.save(&news_state_path)?;
+        if !cli.json {
+            println!("Acknowledged rolling-release news.");
+        }
+        if !cli.check && !cli.news && cli.packages.is_empty() {
+            if cli.json {
+                let remaining = filter_unread(&all_news, &news_state);
+                println!("{}", serde_json::to_string_pretty(&remaining)?);
+            }
+            return Ok(());
+        }
+    }
+
+    let unread_news = filter_unread(&all_news, &news_state);
+    if cli.news {
+        if cli.json {
+            println!("{}", serde_json::to_string_pretty(&unread_news)?);
+        } else if unread_news.is_empty() {
+            println!("No unread rolling-release news.");
+        } else {
+            print_news_items(&unread_news);
+        }
+        return Ok(());
+    }
+
     let runner: Arc<dyn CommandRunner> = Arc::new(OsCommandRunner);
     let backends: Vec<_> = all_backends(runner.clone())
         .into_iter()
@@ -71,9 +141,12 @@ fn run() -> Result<()> {
         .filter(|b| cli.backend.is_empty() || cli.backend.iter().any(|f| f == b.id()))
         .collect();
 
+    let news_action_required = !blocking_news(&unread_news).is_empty();
     let mut report = UpdateRunReport {
         check_only: cli.check,
         active_backends: backends.iter().map(|b| b.id().to_string()).collect(),
+        unread_news: unread_news.clone(),
+        news_action_required,
         ..Default::default()
     };
 
@@ -97,6 +170,34 @@ fn run() -> Result<()> {
     if cli.check {
         print_report(&report, cli.json)?;
         return Ok(());
+    }
+
+    // Enforce rolling-release news review before applying any system update.
+    if !unread_news.is_empty() {
+        let blocking = blocking_news(&unread_news);
+        if !blocking.is_empty() {
+            if cli.yes || cli.json {
+                let ids: Vec<&str> = blocking.iter().map(|n| n.id.as_str()).collect();
+                bail!(
+                    "update blocked by unread action-required rolling-release news ({}). Review with `conchy-update --news` and confirm with `conchy-update --ack-news all`.",
+                    ids.join(", ")
+                );
+            }
+            print_news_items(&unread_news);
+            print!("Have you read and completed the required actions above? [y/N]: ");
+            io::stdout().flush()?;
+            let mut ans = String::new();
+            io::stdin().read_line(&mut ans)?;
+            if !matches!(ans.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+                bail!("update aborted: action-required rolling-release news was not acknowledged.");
+            }
+        } else if !cli.json {
+            print_news_items(&unread_news);
+        }
+        news_state.mark_read(unread_news.iter().map(|n| n.id.clone()));
+        news_state.save(&news_state_path)?;
+        report.unread_news.clear();
+        report.news_action_required = false;
     }
 
     if report.updates.is_empty() && cli.packages.is_empty() {
@@ -134,8 +235,6 @@ fn run() -> Result<()> {
         cli.packages.clone()
     };
     let desc = format!("conchy-update: {}", pkg_names.join(", "));
-
-    let privileged = is_root();
 
     // 1. Pre-snapshot
     if take_snapshots {
@@ -272,12 +371,36 @@ fn invoke_helper_reconcile() -> Result<()> {
     Ok(())
 }
 
+fn print_news_items(items: &[NewsItem]) {
+    println!("Unread rolling-release news ({}):", items.len());
+    for item in items {
+        let tag = if item.requires_action {
+            "[ACTION REQUIRED]"
+        } else {
+            "[INFO]"
+        };
+        if item.date.is_empty() {
+            println!("  {tag} {} ({})", item.title, item.id);
+        } else {
+            println!("  {tag} [{}] {} ({})", item.date, item.title, item.id);
+        }
+        if !item.body.is_empty() {
+            for line in item.body.lines() {
+                println!("    {line}");
+            }
+        }
+    }
+}
+
 fn print_report(report: &UpdateRunReport, json: bool) -> Result<()> {
     if json {
         println!("{}", serde_json::to_string_pretty(report)?);
         return Ok(());
     }
     println!("Backends: {}", report.active_backends.join(", "));
+    if !report.unread_news.is_empty() {
+        print_news_items(&report.unread_news);
+    }
     if report.check_only {
         println!("Available updates: {}", report.updates.len());
         for u in &report.updates {
