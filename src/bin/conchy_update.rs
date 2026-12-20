@@ -152,10 +152,14 @@ fn run() -> Result<()> {
 
     for b in &backends {
         if let Err(err) = b.refresh() {
+            if b.id() == "xbps" {
+                return Err(err.context("XBPS repository refresh failed"));
+            }
             eprintln!("conchy-update: warn: refresh '{}' failed: {err:#}", b.id());
         }
         match b.updates() {
             Ok(mut ups) => report.updates.append(&mut ups),
+            Err(err) if b.id() == "xbps" => return Err(err.context("XBPS update check failed")),
             Err(err) => eprintln!("conchy-update: warn: query '{}' failed: {err:#}", b.id()),
         }
     }
