@@ -31,7 +31,7 @@ fn parses_void_xbps_flatpak_and_fwupd_updates_cleanly() {
         },
     );
     mock.responses.insert(
-        "xbps-install -un".into(),
+        xbps_query_command().into(),
         CmdOutput {
             status: 0,
             stdout: "linux6.18-6.18.68_1 update x86_64 https://repo-default.voidlinux.org/current 12000000 1000000\nconchy-shell-20261208.1_1 update x86_64 https://conchy-os.github.io/conchy-packages/x86_64 9000000 500000\n".into(),
@@ -297,4 +297,39 @@ fn rolling_news_parses_persists_and_blocks_conchy_update_until_acknowledged() {
     let final_state = NewsState::load(&state_path).unwrap();
     assert!(final_state.is_read("2026-12-09-manual-step"));
     assert!(final_state.is_read("2026-12-01-info"));
+}
+
+fn xbps_query_command() -> &'static str {
+    if unsafe { libc::geteuid() } == 0 {
+        "xbps-install -un"
+    } else {
+        "xbps-install -Mun"
+    }
+}
+
+#[test]
+fn xbps_failed_check_does_not_report_an_empty_update_list() {
+    use conchy_pkg::{Backend, backends::XbpsBackend};
+    for status in [0, 1] {
+        let mut mock = MockRunner::default();
+        mock.responses.insert(
+            xbps_query_command().into(),
+            CmdOutput {
+                status,
+                stdout: String::new(),
+                stderr: "ERROR: repository unavailable".into(),
+            },
+        );
+        let backend = XbpsBackend {
+            runner: Arc::new(mock),
+        };
+        backend.refresh().unwrap();
+        assert!(
+            backend
+                .updates()
+                .unwrap_err()
+                .to_string()
+                .contains("repository unavailable")
+        );
+    }
 }

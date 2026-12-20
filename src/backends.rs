@@ -57,6 +57,24 @@ pub struct XbpsBackend {
 }
 
 impl XbpsBackend {
+    fn privileged(&self) -> bool {
+        // SAFETY: geteuid has no preconditions.
+        unsafe { libc::geteuid() == 0 }
+    }
+
+    fn install_checked(&self, args: &[&str]) -> Result<crate::runner::CmdOutput> {
+        let out = run_checked(self.runner.as_ref(), "xbps-install", args)?;
+        // XBPS may return success after skipping an unreachable repository.
+        if out
+            .stderr
+            .lines()
+            .any(|line| line.trim_start().starts_with("ERROR:"))
+        {
+            anyhow::bail!("xbps-install {}: {}", args.join(" "), out.stderr.trim());
+        }
+        Ok(out)
+    }
+
     fn installed_versions(&self) -> HashMap<String, String> {
         let mut map = HashMap::new();
         if let Ok(out) = self.runner.run("xbps-query", &["-l"], &[])
@@ -90,12 +108,16 @@ impl Backend for XbpsBackend {
     }
 
     fn refresh(&self) -> Result<()> {
-        run_checked(self.runner.as_ref(), "xbps-install", &["-S"])?;
+        // Only root can refresh the on-disk index. Other callers sync in the query.
+        if self.privileged() {
+            self.install_checked(&["-S"])?;
+        }
         Ok(())
     }
 
     fn updates(&self) -> Result<Vec<PackageUpdate>> {
-        let out = self.runner.run("xbps-install", &["-un"], &[])?;
+        let flags = if self.privileged() { "-un" } else { "-Mun" };
+        let out = self.install_checked(&[flags])?;
         let installed = self.installed_versions();
         let mut items = Vec::new();
         for line in out.stdout.lines() {
